@@ -1,0 +1,22 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isAdult() { return request.auth != null && request.auth.token.adult == true; }
+    function isImage() { return request.resource.contentType.matches('image/.*') && request.resource.size < 8 * 1024 * 1024; }
+    function matchDoc(id) { return firestore.get(/databases/(default)/documents/matches/$(id)).data; }
+
+    match /users/{uid}/photos/{file} {
+      allow read: if isAdult();
+      allow write: if isAdult() && request.auth.uid == uid && isImage();
+      allow delete: if isAdult() && request.auth.uid == uid;
+    }
+
+    // chat images: only the two matched users, only while the match is active
+    match /chats/{matchId}/{file} {
+      allow read: if isAdult() && request.auth.uid in matchDoc(matchId).users;
+      allow create: if isAdult() && request.auth.uid in matchDoc(matchId).users
+                    && matchDoc(matchId).active == true && isImage();
+      allow update, delete: if false;
+    }
+  }
+}

@@ -1,0 +1,108 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---- helpers ----
+    // `adult` custom claim is set ONLY by the completeProfile Cloud Function.
+    function isAdult()     { return request.auth != null && request.auth.token.adult == true; }
+    function isModerator() { return request.auth != null && request.auth.token.moderator == true; }
+    function isSelf(uid)   { return request.auth != null && request.auth.uid == uid; }
+    function matchDoc(id)  { return get(/databases/$(database)/documents/matches/$(id)).data; }
+    function inMatch(id)   { return isAdult() && request.auth.uid in matchDoc(id).users; }
+    function matchActive(id) { return inMatch(id) && matchDoc(id).active == true; }
+    function blocked(a, b) {
+      return exists(/databases/$(database)/documents/blocks/$(a + '_' + b))
+          || exists(/databases/$(database)/documents/blocks/$(b + '_' + a));
+    }
+
+    // ---- users (public profile) ----
+    match /users/{uid} {
+      allow read: if isAdult() && (resource.data.discoverable == true || isSelf(uid) || isModerator()
+        || exists(/databases/$(database)/documents/matches/$(request.auth.uid + '_' + uid))
+        || exists(/databases/$(database)/documents/matches/$(uid + '_' + request.auth.uid)));
+      allow create: if false;  // created by completeProfile only
+      allow update: if isAdult() && isSelf(uid)
+        && !request.resource.data.diff(resource.data).affectedKeys()
+             .hasAny(['age', 'gender', 'adultVerified', 'banned', 'createdAt']);
+      allow delete: if false;
+
+      // private data: birthDate, FCM tokens
+      match /private/{doc} {
+        allow read, update: if isAdult() && isSelf(uid)
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['birthDate']);
+        allow create, delete: if false;
+      }
+    }
+
+    // ---- likes: doc id = fromUid_toUid ----
+    match /likes/{likeId} {
+      allow read: if isAdult() && (resource.data.fromUid == request.auth.uid
+                                || resource.data.toUid == request.auth.uid);
+      allow create: if isAdult()
+        && request.resource.data.keys().hasOnly(['fromUid', 'toUid', 'createdAt'])
+        && request.resource.data.fromUid == request.auth.uid
+        && request.resource.data.toUid != request.auth.uid
+        && likeId == request.auth.uid + '_' + request.resource.data.toUid
+        && request.resource.data.createdAt == request.time
+        && !blocked(request.auth.uid, request.resource.data.toUid);
+      allow update, delete: if false;
+    }
+
+    // ---- matches: created ONLY by the onLikeCreated Cloud Function ----
+    match /matches/{matchId} {
+      allow read: if isAdult() && request.auth.uid in resource.data.users;
+      allow write: if false;
+    }
+
+    // ---- messages ----
+    match /messages/{msgId} {
+      allow read: if inMatch(resource.data.matchId);
+      allow create: if matchActive(request.resource.data.matchId)
+        && request.resource.data.keys().hasOnly(['matchId', 'senderId', 'type', 'text', 'imagePath', 'createdAt'])
+        && request.resource.data.senderId == request.auth.uid
+        && request.resource.data.type in ['text', 'image']
+        && (request.resource.data.type == 'text'
+            || request.resource.data.imagePath.matches('chats/' + request.resource.data.matchId + '/.*'))
+        && (request.resource.data.get('text', '') is string)
+        && request.resource.data.get('text', '').size() <= 2000
+        && request.resource.data.createdAt == request.time;
+      // recipient may only set readAt (read receipt)
+      allow update: if inMatch(resource.data.matchId)
+        && resource.data.senderId != request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readAt']);
+      allow delete: if false;
+    }
+
+    // ---- calls: created/updated ONLY by callable functions ----
+    match /calls/{callId} {
+      allow read: if isAdult() && (resource.data.callerId == request.auth.uid
+                                || resource.data.calleeId == request.auth.uid);
+      allow write: if false;
+    }
+
+    // ---- reports: write-only for users, read by moderators ----
+    match /reports/{reportId} {
+      allow create: if isAdult()
+        && request.resource.data.keys().hasOnly(['reporterId', 'reportedId', 'reason', 'details', 'matchId', 'status', 'createdAt'])
+        && request.resource.data.reporterId == request.auth.uid
+        && request.resource.data.reportedId != request.auth.uid
+        && request.resource.data.status == 'open'
+        && request.resource.data.createdAt == request.time;
+      allow read, update: if isModerator();
+      allow delete: if false;
+    }
+
+    // ---- blocks: doc id = blockerId_blockedId ----
+    match /blocks/{blockId} {
+      allow create: if isAdult()
+        && request.resource.data.keys().hasOnly(['blockerId', 'blockedId', 'createdAt'])
+        && request.resource.data.blockerId == request.auth.uid
+        && blockId == request.auth.uid + '_' + request.resource.data.blockedId
+        && request.resource.data.createdAt == request.time;
+      allow read, delete: if isAdult() && resource.data.blockerId == request.auth.uid;
+      allow update: if false;
+    }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}
